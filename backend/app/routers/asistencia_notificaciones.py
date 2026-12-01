@@ -1,19 +1,16 @@
 import os
-import smtplib
-import time  # <-- Añadido para el control de tiempo
+import time
+import threading
 from datetime import date
-from email.mime.text import MIMEText
 from fastapi import BackgroundTasks
 from sqlmodel import Session, select
+from correo import enviar_email
 
-# Importaciones basadas en tus modelos expuestos
 from models.model import (
     Notificacion,
     Aprendiz,
     Fichas,
     Administrador,
-    Asistencia,
-    EstadoAsistencia,
     TipoNotificacion,
 )
 
@@ -23,47 +20,58 @@ SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USER = os.getenv("SMTP_USER")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
 
+# Un solo correo a la vez en todo el proceso
+_lock_correo = threading.Lock()
+
 
 def enviar_correo(destinatario: str, asunto: str, cuerpo: str):
-    """Envía un correo con un retraso prudente para evitar bloqueos por ráfaga en Gmail."""
-    if not SMTP_HOST or not destinatario:
+    """Envía un correo a la vez, con 2 s de espera para evitar bloqueos por ráfaga."""
+    if not destinatario:
         return
-    try:
-        # CAMBIO CLAVE: Esperamos 2 segundos antes de conectar.
-        # Como corre en BackgroundTasks, el usuario no sentirá lentitud en la app.
-        time.sleep(2)
-
-        mensaje = MIMEText(cuerpo)
-        mensaje["Subject"] = asunto
-        mensaje["From"] = SMTP_USER
-        mensaje["To"] = destinatario
-
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as servidor:
-            servidor.starttls()
-            servidor.login(SMTP_USER, SMTP_PASSWORD)
-            servidor.sendmail(SMTP_USER, [destinatario], mensaje.as_string())
-    except Exception as e:
-        print(f"Error crítico en pasarela SMTP hacia {destinatario}: {e}")
+    with _lock_correo:
+        try:
+            time.sleep(2)
+            enviar_email(destinatario, asunto, cuerpo)
+        except Exception as e:
+            print(f"Error crítico enviando correo hacia {destinatario}: {e}")
 
 
-def _ultima_notificacion_hoy(
+def _ya_notificado(
     session: Session,
     id_apr: int,
     id_fic: int,
-    tipo: TipoNotificacion
+    tipo: TipoNotificacion,
+    desde: date,
 ) -> bool:
-    """Verifica de forma estricta si ya se generó una alerta idéntica HOY."""
-    hoy = date.today()
-    alerta_hoy = session.exec(
-        select(Notificacion)
-        .where(
+    """True si ya existe una notificación de este tipo dentro del episodio actual."""
+    if desde is None:
+        return False
+    existe = session.exec(
+        select(Notificacion.Id_Not).where(
             Notificacion.Id_Apr == id_apr,
             Notificacion.Id_Fic == id_fic,
             Notificacion.Tip_Not == tipo,
-            Notificacion.Fec_Not == hoy,
+            Notificacion.Fec_Not >= desde,
         )
     ).first()
-    return alerta_hoy is not None
+    return existe is not None
+
+
+def _registrar_y_enviar(
+    session: Session,
+    background: BackgroundTasks,
+    aprendiz: Aprendiz,
+    ficha: Fichas,
+    tipo: TipoNotificacion,
+    asunto: str,
+    cuerpo: str,
+):
+    session.add(Notificacion(
+        Asu_Not=asunto, Men_Not=cuerpo, Fec_Not=date.today(),
+        Id_Apr=aprendiz.Id_Apr, Id_Fic=ficha.Id_Fic, Tip_Not=tipo,
+    ))
+    session.commit()
+    background.add_task(enviar_correo, aprendiz.Cor_Apr, asunto, cuerpo)
 
 
 def evaluar_y_notificar(
@@ -74,76 +82,77 @@ def evaluar_y_notificar(
     estado: dict,
 ):
     """
-    Evalúa el estado del aprendiz y dispara alertas incluyendo las fechas de las fallas.
+    Avisos por episodio:
+    - Racha: aviso a los 2 días, alerta a los 3. Si la racha vuelve a 0, se reinicia.
+    - Acumulado: aviso a las 4 fallas, alerta a las 5. Si baja (excusa) y vuelve a subir, se reinicia.
     """
+    id_apr, id_fic = aprendiz.Id_Apr, ficha.Id_Fic
+    datos = (
+        f"El aprendiz {aprendiz.Nom_Apr} {aprendiz.Ape_Apr} "
+        f"(documento {aprendiz.Num_ide_Apr}, ficha {ficha.Num_Fic})"
+    )
+
+    racha = estado["racha_dias"]
+    racha_desde = estado["racha_desde"]
+    fechas_racha = ", ".join(str(f) for f in estado["fechas_racha"])
+
+    acumulado = estado["acumulado"]
+    ultima_falla = estado["ultima_falla"]
+    fechas_fallas = ", ".join(str(f) for f in estado["fechas_fallas"])
+
     # =========================================================================
-    # 1. ALERTA POR RACHA SEGUIDA (Exactamente 3 Fallas Consecutivas)
+    # 1. RACHA — AVISO PREVENTIVO (2 días seguidos)
     # =========================================================================
-    if estado["racha_dias"] == 3:
+    if racha == 2:
+        tipo = TipoNotificacion.riesgo_racha
+        if not _ya_notificado(session, id_apr, id_fic, tipo, racha_desde):
+            asunto = "Aviso: riesgo de deserción por inasistencia consecutiva"
+            cuerpo = (
+                f"{datos} lleva {racha} días seguidos sin asistir. "
+                f"Un día más completa 3 días consecutivos.\n\n"
+                f"Fechas de las fallas: {fechas_racha}."
+            )
+            _registrar_y_enviar(session, background, aprendiz, ficha, tipo, asunto, cuerpo)
+
+    # =========================================================================
+    # 2. RACHA — ALERTA (3 días seguidos)
+    # =========================================================================
+    if racha == 3:
         tipo = TipoNotificacion.desercion
-
-        if not _ultima_notificacion_hoy(session, aprendiz.Id_Apr, ficha.Id_Fic, tipo):
-            registros_racha = session.exec(
-                select(Asistencia.Fec_Asi)
-                .where(
-                    Asistencia.Id_Apr == aprendiz.Id_Apr,
-                    Asistencia.Id_Fic == ficha.Id_Fic,
-                    Asistencia.Es_Asi == EstadoAsistencia.falla
-                )
-                .order_by(Asistencia.Fec_Asi.desc())
-                .limit(3)
-            ).all()
-
-            fechas_texto = ", ".join([str(fec) for fec in sorted(registros_racha)])
-
+        if not _ya_notificado(session, id_apr, id_fic, tipo, racha_desde):
             asunto = "Alerta: posible deserción por inasistencia consecutiva"
             cuerpo = (
-                f"El aprendiz {aprendiz.Nom_Apr} {aprendiz.Ape_Apr} "
-                f"(documento {aprendiz.Num_ide_Apr}, ficha {ficha.Num_Fic}) "
-                f"lleva exactamente {estado['racha_dias']} días seguidos sin asistir (Fallas).\n\n"
-                f"Fechas de las fallas consecutivas: {fechas_texto}."
+                f"{datos} lleva exactamente {racha} días seguidos sin asistir (Fallas).\n\n"
+                f"Fechas de las fallas consecutivas: {fechas_racha}."
             )
-
-            session.add(Notificacion(
-                Asu_Not=asunto, Men_Not=cuerpo, Fec_Not=date.today(),
-                Id_Apr=aprendiz.Id_Apr, Id_Fic=ficha.Id_Fic, Tip_Not=tipo,
-            ))
-            session.commit()
-            background.add_task(enviar_correo, aprendiz.Cor_Apr, asunto, cuerpo)
+            _registrar_y_enviar(session, background, aprendiz, ficha, tipo, asunto, cuerpo)
 
     # =========================================================================
-    # 2. ALERTA POR ACUMULADO INTERCALADO (Exactamente 5 Fallas Totales Activas)
+    # 3. ACUMULADO — AVISO PREVENTIVO (4 fallas)
     # =========================================================================
-    if estado["acumulado"] == 5:
+    if acumulado == 4:
+        tipo = TipoNotificacion.riesgo_acumulado
+        if not _ya_notificado(session, id_apr, id_fic, tipo, ultima_falla):
+            asunto = "Aviso: riesgo de deserción por fallas acumuladas"
+            cuerpo = (
+                f"{datos} presenta un acumulado actual de {acumulado} fallas. "
+                f"Una falla más completa 5 fallas acumuladas.\n\n"
+                f"Fechas de las fallas registradas: {fechas_fallas}."
+            )
+            _registrar_y_enviar(session, background, aprendiz, ficha, tipo, asunto, cuerpo)
+
+    # =========================================================================
+    # 4. ACUMULADO — ALERTA (5 fallas)
+    # =========================================================================
+    if acumulado == 5:
         tipo = TipoNotificacion.advertencia
-
-        if not _ultima_notificacion_hoy(session, aprendiz.Id_Apr, ficha.Id_Fic, tipo):
-            registros_acumulado = session.exec(
-                select(Asistencia.Fec_Asi)
-                .where(
-                    Asistencia.Id_Apr == aprendiz.Id_Apr,
-                    Asistencia.Id_Fic == ficha.Id_Fic,
-                    Asistencia.Es_Asi == EstadoAsistencia.falla
-                )
-                .order_by(Asistencia.Fec_Asi.asc())
-            ).all()
-
-            fechas_texto = ", ".join([str(fec) for fec in registros_acumulado])
-
+        if not _ya_notificado(session, id_apr, id_fic, tipo, ultima_falla):
             asunto = "Alerta: posible deserción por fallas acumuladas"
             cuerpo = (
-                f"El aprendiz {aprendiz.Nom_Apr} {aprendiz.Ape_Apr} "
-                f"(documento {aprendiz.Num_ide_Apr}, ficha {ficha.Num_Fic}) "
-                f"presenta un acumulado actual de {estado['acumulado']} fallas en el semestre.\n\n"
-                f"Fechas de las fallas registradas: {fechas_texto}."
+                f"{datos} presenta un acumulado actual de {acumulado} fallas en el semestre.\n\n"
+                f"Fechas de las fallas registradas: {fechas_fallas}."
             )
-
-            session.add(Notificacion(
-                Asu_Not=asunto, Men_Not=cuerpo, Fec_Not=date.today(),
-                Id_Apr=aprendiz.Id_Apr, Id_Fic=ficha.Id_Fic, Tip_Not=tipo,
-            ))
-            session.commit()
-            background.add_task(enviar_correo, aprendiz.Cor_Apr, asunto, cuerpo)
+            _registrar_y_enviar(session, background, aprendiz, ficha, tipo, asunto, cuerpo)
 
 
 def notificar_lista_no_llamada(
@@ -157,7 +166,7 @@ def notificar_lista_no_llamada(
 ):
     """Notifica individualmente a los coordinadores espaciando los correos."""
     coordinadores = session.exec(
-        select(Administrador).where(Administrador.Es_Adm.is_(True))
+        select(Administrador).where(Administrador.Es_Adm == True)
     ).all()
 
     asunto = f"Instructor no registró asistencia — Ficha {ficha.Num_Fic}"
@@ -178,6 +187,5 @@ def notificar_lista_no_llamada(
         ))
     session.commit()
 
-    # Al usar la función con delay, FastAPI los enviará uno por uno dejando respirar al SMTP
     for coordinador in coordinadores:
         background.add_task(enviar_correo, coordinador.Cor_Adm, asunto, cuerpo)

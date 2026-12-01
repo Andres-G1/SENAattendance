@@ -57,6 +57,8 @@ class TipoNotificacion(str, Enum):
     advertencia = "ADVERTENCIA_ACUMULADO"
     desercion = "DESERCION_RACHA"
     sin_lista = "LISTA_NO_LLAMADA"
+    riesgo_acumulado = "RIESGO_ACUMULADO"
+    riesgo_racha = "RIESGO_RACHA"
 
 
 # =========================================================
