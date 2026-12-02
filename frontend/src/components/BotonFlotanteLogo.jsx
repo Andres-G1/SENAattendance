@@ -2,8 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import "../styles/boton-flotante-logo.css";
 
-/* Rutas donde no se muestra el botón (login y recuperación) */
-const RUTAS_OCULTAS = ["/", "/password"];
+/* Rutas donde no se muestra el botón (recuperación de contraseña) */
+const RUTAS_OCULTAS = ["/password"];
+
+/* En el login solo se muestra la guía de inicio de sesión */
+const RUTA_LOGIN = "/";
 
 /* PDFs de las guías (carpeta frontend/public/guias) */
 const GUIA_GENERAL = "/guias/1_Inicio_de_sesion_y_cuenta.pdf";
@@ -15,7 +18,8 @@ const GUIAS_POR_ROL = {
 
 export default function BotonFlotanteLogo() {
   const location = useLocation();
-  const guiaRol = GUIAS_POR_ROL[localStorage.getItem("role")];
+  const enLogin = location.pathname === RUTA_LOGIN;
+  const guiaRol = enLogin ? null : GUIAS_POR_ROL[localStorage.getItem("role")];
   const [abierto, setAbierto] = useState(false);
   const contenedorRef = useRef(null);
 

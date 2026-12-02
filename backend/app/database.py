@@ -10,7 +10,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 # Control de seguridad: Si no encuentra la variable o sigue con la plantilla de ejemplo
 if not DATABASE_URL or "TU_CONTRASEÑA" in DATABASE_URL:
     # Usamos tus credenciales reales como respaldo directo
-    DATABASE_URL = "mysql+pymysql://root:212202@127.0.0.1:3306/SENAattendance"
+    DATABASE_URL = "mysql+pymysql://root:1234@127.0.0.1:3306/SENAattendance"
 
 engine = create_engine(DATABASE_URL, echo=True)
 
